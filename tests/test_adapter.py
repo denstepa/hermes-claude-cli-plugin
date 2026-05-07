@@ -121,7 +121,7 @@ def test_complete_simple_user_prompt(tmp_path):
     assert out["claude_cli_raw"]["session_id"] == "sess-1"
 
 
-def test_system_messages_become_append_system_prompt():
+def test_system_messages_become_system_prompt():
     adapter = ClaudeCliAdapter()
     payload = {"type": "result", "result": "ok", "is_error": False, "session_id": "x"}
     with patch.object(claude_cli_adapter.subprocess, "run",
@@ -137,13 +137,16 @@ def test_system_messages_become_append_system_prompt():
             }
         )
     argv = run.call_args.args[0]
-    sys_idx = argv.index("--append-system-prompt")
+    # ``--system-prompt`` replaces (not appends to) Claude Code's default
+    # agentic prompt — see _build_argv for the rationale.
+    assert "--append-system-prompt" not in argv
+    sys_idx = argv.index("--system-prompt")
     sys_value = argv[sys_idx + 1]
     assert "You are concise." in sys_value
     assert "Cwd: /tmp." in sys_value
 
 
-def test_no_system_prompt_omits_flag():
+def test_no_system_prompt_uses_stub():
     adapter = ClaudeCliAdapter()
     payload = {"type": "result", "result": "ok", "is_error": False, "session_id": "x"}
     with patch.object(claude_cli_adapter.subprocess, "run",
@@ -153,6 +156,27 @@ def test_no_system_prompt_omits_flag():
         )
     argv = run.call_args.args[0]
     assert "--append-system-prompt" not in argv
+    sys_idx = argv.index("--system-prompt")
+    assert argv[sys_idx + 1] == "You are a helpful AI assistant."
+
+
+def test_argv_includes_lean_mode_flags():
+    """Sanity: the speed/cost-trim flags from _build_argv all land."""
+    adapter = ClaudeCliAdapter()
+    payload = {"type": "result", "result": "ok", "is_error": False, "session_id": "x"}
+    with patch.object(claude_cli_adapter.subprocess, "run",
+                      return_value=_mock_completed(payload)) as run:
+        adapter.complete(
+            {"model": "sonnet", "messages": [{"role": "user", "content": "hi"}]}
+        )
+    argv = run.call_args.args[0]
+    assert "--strict-mcp-config" in argv
+    assert "--mcp-config" in argv
+    assert '{"mcpServers":{}}' in argv
+    assert "--setting-sources" in argv
+    assert "--disable-slash-commands" in argv
+    assert "--tools" in argv
+    assert "--no-session-persistence" in argv
 
 
 def test_multi_turn_history_in_stdin():

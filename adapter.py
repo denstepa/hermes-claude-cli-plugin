@@ -449,9 +449,21 @@ class ClaudeCliAdapter:
             "--output-format", "json",
             "--max-turns", "1",
             "--disallowed-tools", "*",
+            # Strip everything Claude Code loads by default that an
+            # API-style provider doesn't need. Without these flags a
+            # single "hi" round-trips ~5s and creates a 60k-token
+            # prompt cache (~$0.08); with them it's ~3s and ~$0.001.
+            "--strict-mcp-config",
+            "--mcp-config", '{"mcpServers":{}}',
+            "--setting-sources", "",
+            "--disable-slash-commands",
+            "--tools", "",
+            "--no-session-persistence",
         ]
-        if system:
-            argv += ["--append-system-prompt", system]
+        # Replace (not append) the system prompt: Hermes treats
+        # claude-cli as a chat-completions provider, so the agentic
+        # default prompt only inflates context and pollutes responses.
+        argv += ["--system-prompt", system or "You are a helpful AI assistant."]
         return argv
 
     def _subprocess_env(self) -> dict[str, str]:
