@@ -1,0 +1,5 @@
+name: claude-cli
+kind: model-provider
+version: 1.0.0
+description: Claude Code CLI as subprocess provider for Hermes (first-party billing)
+author: hermes-claude-cli-plugin

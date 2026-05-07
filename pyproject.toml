@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-claude-cli-plugin"
+version = "1.0.0"
+description = "Hermes provider plugin routing inference through the local Claude Code CLI"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "denstepa" }]
+license = { text = "MIT" }
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Two flags work together:
+# * ``--import-mode=importlib`` — load each test file as an isolated module
+#   so we don't depend on parent ``__init__.py`` imports succeeding.
+# * ``--confcutdir=tests`` — stop pytest from walking up to the plugin
+#   root and trying to collect ``__init__.py`` (hermes' plugin entry
+#   point) as a test module. Without this, pytest would import
+#   ``__init__.py`` without a parent package and fail on its relative
+#   imports.
+addopts = "-ra --import-mode=importlib --confcutdir=tests"
