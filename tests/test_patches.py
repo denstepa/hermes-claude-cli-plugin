@@ -31,6 +31,7 @@ def test_all_patches_landed(patched_plugin_loaded):
         "resolve_runtime_provider",
         "auxiliary_resolve_provider_client",
         "create_openai_client",
+        "tool_bridge_configured",
     }
     assert expected_keys <= landed.keys(), f"missing diagnostic keys: {expected_keys - landed.keys()}"
     missing = [k for k, v in landed.items() if not v]

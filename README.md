@@ -69,12 +69,29 @@ hermes -z "Reply with HERMES_OK only"
 | `resolve_runtime_provider("claude-cli")` | function wrap |
 | `agent.auxiliary_client.resolve_provider_client("claude-cli")` | function wrap (auxiliary tasks: title generation, context compression) |
 | `AIAgent._create_openai_client` | method wrap (main agent dispatch) |
+| Tool catalog bridge (`tool_catalog_bridge.configure(...)`) | configures Hermes' `_invoke_tool` + tool list as the loopback executor |
 
-Streaming is handled inside the adapter via a fake-stream iterator (one content
-chunk + one `finish_reason="stop"` chunk). UX-wise, you see a spinner then the
-full reply at once — same as the original soft-fork. Real `--output-format
-stream-json` is a future improvement and replaces only the iterator; nothing
-else has to change.
+The lean (no-tools) path uses a fake-stream iterator (one content chunk + one
+`finish_reason="stop"` chunk). UX-wise you see a spinner then the full reply at
+once.
+
+The **tools-mode path** activates when Hermes passes a non-empty `tools=[...]`
+list. It runs `claude -p` as the agentic runner (`--output-format stream-json`,
+`--mcp-config <tempfile>`, `--allowedTools mcp__hermes__*`) so the model
+issues real `tool_use` blocks against an in-process HTTP MCP loopback that
+dispatches each call back into the calling AIAgent's `_invoke_tool`. JSONL
+events stream through `_JsonlStreamIterator` and are surfaced as OpenAI-shape
+chunks — Hermes' streaming consumer doesn't need to know the difference.
+
+### Tools mode quick toggle
+
+Tools mode is automatic — Hermes already passes `tools=` for any agentic
+session. To verify it's active:
+
+```bash
+HERMES_DEBUG_LOG=1 hermes -z "Add 'milk' to my Einkaufen list"
+# → look for: "MCP loopback up on 127.0.0.1:<port>"
+```
 
 ## Tests
 
@@ -94,18 +111,103 @@ to force-enable them, or run from inside the hermes-agent venv.
 
 ```
 hermes-claude-cli-plugin/
-├── __init__.py           # entry: register profile + apply patches
-├── plugin.yaml           # name/kind/version metadata
-├── adapter.py            # ClaudeCliAdapter (subprocess logic + fake stream)
-├── _patches.py           # the six monkey-patch helpers
+├── __init__.py             # entry: register profile + apply patches
+├── plugin.yaml             # name/kind/version metadata
+├── adapter.py              # ClaudeCliAdapter (subprocess logic + fake stream
+│                           #   for lean path; JSONL stream parser for tools-mode)
+├── _patches.py             # monkey-patches (incl. Patch G/H bridge wiring)
+├── mcp_loopback.py         # in-process HTTP MCP loopback (singleton, atexit)
+├── tool_catalog_bridge.py  # OpenAI tool defs ↔ MCP tool defs translator
 ├── tests/
-│   ├── conftest.py       # locates hermes-agent + sets up HERMES_HOME
-│   ├── test_adapter.py   # mocked-subprocess tests + opt-in live test
-│   ├── test_patches.py   # asserts wraps land + delegate correctly
-│   └── test_profile.py   # asserts profile registered through discovery
+│   ├── conftest.py             # locates hermes-agent + sets up HERMES_HOME
+│   ├── test_adapter.py         # lean-path subprocess tests + opt-in live test
+│   ├── test_adapter_tools.py   # tools-mode opt-in live test (HERMES_RUN_LIVE_CLAUDE_CLI=1)
+│   ├── test_concurrency.py     # parallel session isolation
+│   ├── test_jsonl_parser.py    # canned event streams → OpenAI chunks
+│   ├── test_mcp_loopback.py    # server lifecycle, auth, session store
+│   ├── test_patches.py         # asserts wraps land + delegate
+│   ├── test_patches_bridge.py  # Patch G/H closures
+│   ├── test_profile.py         # asserts profile registered
+│   └── test_tool_catalog_bridge.py  # name sanitization, schema translation, dispatch
 ├── README.md
 └── .gitignore
 ```
+
+## Troubleshooting
+
+### `MCP loopback unavailable: the mcp package is not installed`
+
+Tools-mode requires `mcp >= 1.27`, `uvicorn`, and `starlette`. Reinstall with:
+
+```bash
+pip install -e "$HERMES_HOME/plugins/model-providers/claude-cli"
+```
+
+If you can't install into the Hermes venv, the lean (no-tools) path keeps working
+— Hermes' agent loop just won't see the model issue tool calls; you'll get
+plain-text replies without skill execution.
+
+### Tools-mode call hangs
+
+Most likely cause: the `claude` binary is waiting for an interactive permission
+prompt, but we're in headless `-p` mode. The plugin uses
+`--allowedTools mcp__hermes__*` (whitelist) so this shouldn't happen — but if
+you're running an older `claude` build, upgrade:
+
+```bash
+npm install -g @anthropic-ai/claude-code@latest
+```
+
+### `tool 'mcp__hermes__X' raised RuntimeError: tool dispatch attempted without a session context`
+
+The loopback received a tool call but couldn't resolve the `x-session-key`
+header back to a registered AIAgent. Causes (most → least common):
+
+1. The session expired (10-min TTL). Restart Hermes.
+2. A second Hermes session was started while the first was still in flight,
+   and the env-var token-substitution clashed. Each adapter call writes a
+   fresh `mcp.json` and registers its own session, so this should be safe —
+   if it isn't, file a bug.
+3. Your `claude` binary is too old to support `${VAR}` substitution in
+   `mcp.json` headers. Upgrade.
+
+### Test connectivity manually
+
+If the live test fails, try the loopback directly:
+
+```bash
+python -c "
+import sys; sys.path.insert(0, '<plugin-dir>')
+import mcp_loopback
+rt = mcp_loopback.get_runtime()
+print(f'URL: {rt.base_url}')
+print(f'token: {rt.owner_token}')
+"
+# Then in another terminal:
+curl -X POST http://127.0.0.1:<port>/mcp \
+    -H "Authorization: Bearer <token>" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/json, text/event-stream" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"x","version":"0"}}}'
+```
+
+You should get a JSON response with `serverInfo.name = hermes-claude-cli-loopback`.
+A 401 means token mismatch (env var not threaded through). A 404 with `x-session-key`
+means the session expired.
+
+### Cost concerns
+
+Tools-mode loads `--setting-sources user` which inflates the system prompt to
+~70K tokens (skills + tool catalog) on the first call. With Opus 4.7 1M context,
+that's ~$0.45 for a single tool round-trip. Mitigations:
+
+* **Use a cheaper model.** Pass `--model claude-haiku-4-5` (Hermes does this for
+  aux tasks already; configure your main model in `config.yaml`).
+* **Reuse the session.** Cache reads cost ~12× less than cache creation. Within
+  a 1h window, subsequent calls drop to ~$0.05 on Opus or ~$0.01 on Haiku.
+* **Subscription billing.** All `total_cost_usd` values are API-equivalent
+  estimates; with `~/.claude/.credentials.json` you pay $0 in actual money but
+  burn Max-quota.
 
 ## Recovering when an upstream rename breaks a patch
 

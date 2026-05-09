@@ -179,6 +179,91 @@ def test_argv_includes_lean_mode_flags():
     assert "--no-session-persistence" in argv
 
 
+def test_argv_with_tools_branch_has_correct_shape():
+    """The tools-mode argv enables stream-json + MCP, drops the lean flags."""
+    adapter = ClaudeCliAdapter()
+    argv = adapter._build_argv_with_tools(
+        model="claude-haiku-4-5",
+        system="You are a Hermes runner.",
+        mcp_config_path="/tmp/mcp.json",
+    )
+    # Required tools-mode flags
+    assert "--output-format" in argv
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    assert "--verbose" in argv
+    assert "--setting-sources" in argv
+    assert argv[argv.index("--setting-sources") + 1] == "user"
+    assert "--allowedTools" in argv
+    assert argv[argv.index("--allowedTools") + 1] == "mcp__hermes__*"
+    assert "--strict-mcp-config" in argv
+    assert "--mcp-config" in argv
+    assert argv[argv.index("--mcp-config") + 1] == "/tmp/mcp.json"
+
+    # `--permission-mode bypassPermissions` must NOT be present:
+    # PoC validated that whitelist-only (--allowedTools) is sufficient
+    # in headless mode, and bypass mode triggers auto-mode-classifier
+    # blocks that surface as cryptic failures.
+    assert "bypassPermissions" not in argv
+
+    # Lean-mode-only flags must NOT be present:
+    assert "--max-turns" not in argv
+    assert "--disallowed-tools" not in argv
+    assert "--disable-slash-commands" not in argv
+    assert "--tools" not in argv  # whitelist via --allowedTools instead
+    assert "--no-session-persistence" not in argv
+
+    # `--system-prompt` REPLACE form is wrong here — claude needs its
+    # own agentic baseline. We use --append-system-prompt instead.
+    assert "--system-prompt" not in argv
+    assert "--append-system-prompt" in argv
+
+
+def test_argv_with_tools_omits_system_when_empty():
+    adapter = ClaudeCliAdapter()
+    argv = adapter._build_argv_with_tools(
+        model="m",
+        system="",
+        mcp_config_path="/tmp/x.json",
+    )
+    assert "--append-system-prompt" not in argv
+
+
+def test_subprocess_env_strips_credentials():
+    """Critical: ANTHROPIC_API_KEY etc. must not leak into the subprocess
+    so subscription billing stays the only auth path."""
+    import os
+    adapter = ClaudeCliAdapter()
+    # Set fake creds in the parent env to verify they get stripped.
+    sentinels = {
+        "ANTHROPIC_API_KEY": "sk-ant-fake",
+        "ANTHROPIC_AUTH_TOKEN": "fake-token",
+        "CLAUDE_CODE_OAUTH_TOKEN": "fake-oauth",
+        "AWS_BEARER_TOKEN_BEDROCK": "fake-bedrock",
+    }
+    saved = {k: os.environ.get(k) for k in sentinels}
+    try:
+        os.environ.update(sentinels)
+        env = adapter._subprocess_env()
+        for key in sentinels:
+            assert key not in env, f"{key} leaked into subprocess env!"
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_subprocess_env_passes_through_extras():
+    adapter = ClaudeCliAdapter()
+    env = adapter._subprocess_env(extra={
+        "HERMES_MCP_TOKEN": "t-abc",
+        "HERMES_MCP_SESSION_KEY": "s-def",
+    })
+    assert env["HERMES_MCP_TOKEN"] == "t-abc"
+    assert env["HERMES_MCP_SESSION_KEY"] == "s-def"
+
+
 def test_multi_turn_history_in_stdin():
     adapter = ClaudeCliAdapter()
     payload = {"type": "result", "result": "...", "is_error": False, "session_id": "x"}

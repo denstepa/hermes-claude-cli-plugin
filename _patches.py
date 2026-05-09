@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import weakref
 from typing import Any
 
 try:
@@ -389,6 +390,23 @@ def _patch_create_openai_client() -> None:
                 k: v for k, v in client_kwargs.items() if k in _OPENAI_CLIENT_KWARG_KEYS
             }
             client = ClaudeCliAdapter(**safe_kwargs)
+            # Stash a weak reference to the AIAgent. The adapter's
+            # tools-mode (Phase 4) reads it to populate
+            # SessionContext.agent_handle so the loopback bridge can
+            # dispatch tool calls back into the right agent.
+            #
+            # Why weakref: avoid creating a refcycle with the AIAgent
+            # (agent → client → agent) that would prevent natural GC.
+            # If shared=True, the adapter may outlive the agent that
+            # created it; the bridge handles a dead weakref by skipping
+            # tools-mode and falling back to text-only output.
+            try:
+                client._hermes_agent_ref = weakref.ref(self)  # type: ignore[attr-defined]
+            except TypeError:
+                # Some test stubs aren't weakref-able (e.g. plain objects
+                # constructed via SimpleNamespace). Degrade silently —
+                # tools-mode will simply detect the missing ref and skip.
+                client._hermes_agent_ref = None  # type: ignore[attr-defined]
             try:
                 _ctx = self._client_log_context()
             except Exception:
@@ -407,18 +425,143 @@ def _patch_create_openai_client() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Patch G: expose Hermes' tool catalog to the loopback bridge.
+# Patch H: expose Hermes' tool executor to the loopback bridge.
+#
+# Both are implemented as a single ``configure(...)`` call on the bridge
+# singleton, with closures that resolve the right AIAgent via the
+# SessionContext attached to each MCP request. The bridge module's own
+# ``is_configured()`` flag serves as the "patch landed" marker.
+#
+# Lazy import: ``tool_catalog_bridge`` imports ``mcp_loopback``, which
+# pulls in ``mcp`` / ``starlette`` / ``uvicorn``. We don't want plugin
+# load to fail when those are missing; the bridge only matters when an
+# adapter call actually requests tools, so we defer the import until
+# this patch fires (which is safe because apply_patches is idempotent
+# and degrades gracefully if the import errors).
+# ---------------------------------------------------------------------------
+
+
+def _hermes_catalog_provider(session: Any) -> list[dict[str, Any]]:
+    """Return the Hermes-side OpenAI-format tool list for ``session``.
+
+    Resolution order:
+      1. ``session.agent_handle`` (set by the adapter when it registers
+         the per-call SessionContext). This is the live AIAgent's
+         filtered toolset — what the model should actually see.
+      2. Empty list if the session is missing or its agent has been
+         garbage-collected (weakref dead). The MCP server will return
+         an empty ``tools/list`` and the model will refuse to call
+         anything; that's the correct degraded behavior, not a crash.
+    """
+    if session is None:
+        return []
+    agent = getattr(session, "agent_handle", None)
+    if agent is None:
+        return []
+    tools = getattr(agent, "tools", None)
+    if not isinstance(tools, list):
+        return []
+    return list(tools)
+
+
+def _hermes_tool_executor(name: str, args: dict[str, Any], session: Any) -> str:
+    """Dispatch ``name`` into ``session``'s AIAgent via ``_invoke_tool``.
+
+    Why pass ``pre_tool_block_checked=True``: Hermes' plugin-pre-call
+    block hook fires inside ``_invoke_tool`` itself when this flag is
+    False. Tools dispatched through the loopback have already passed the
+    MCP server's allow-list (``mcp__hermes__*``); re-firing the block
+    hook would double-fire it for plugins that count invocations.
+
+    Why an empty ``messages`` list: ``_invoke_tool`` only consults
+    messages for tools that mutate the conversation transcript
+    (``write_file``, ``patch``, etc.). The agentic loop happens inside
+    ``claude -p``, not Hermes, so passing the live transcript is wrong.
+    Tools that need transcript context will receive an empty one —
+    which is the same as how a fresh subagent would see them.
+    """
+    if session is None:
+        raise RuntimeError(
+            "tool dispatch attempted without a session context — "
+            "loopback session_key may have expired or auth middleware "
+            "didn't stamp the request"
+        )
+    agent = getattr(session, "agent_handle", None)
+    if agent is None:
+        raise RuntimeError(
+            "tool dispatch attempted but the AIAgent reference is "
+            "unavailable (likely garbage-collected after the adapter "
+            "spawned the subprocess)"
+        )
+    invoke = getattr(agent, "_invoke_tool", None)
+    if invoke is None:
+        raise RuntimeError(
+            "AIAgent._invoke_tool not present — upstream Hermes API "
+            "may have changed"
+        )
+    return invoke(
+        name,
+        args,
+        "",  # effective_task_id — unused for most tools
+        None,  # tool_call_id — claude-side; not threaded through MCP
+        messages=[],
+        pre_tool_block_checked=True,
+    )
+
+
+def _patch_expose_tool_bridge() -> None:
+    """Install the Hermes-backed catalog + executor into the bridge.
+
+    Idempotent via the bridge's own ``is_configured()`` flag. If the
+    bridge module fails to import (missing ``mcp`` SDK), log once at
+    INFO and skip — adapter falls back to its tools-less path with a
+    one-time WARN when a caller asks for tools.
+    """
+    try:
+        from . import tool_catalog_bridge as _tcb
+    except ImportError:
+        try:
+            import tool_catalog_bridge as _tcb  # type: ignore[no-redef]
+        except ImportError as exc:
+            # WARNING (not INFO) because this is a real degradation:
+            # the user wired up tools-mode but it won't activate, and
+            # without this surfaced they'd just see XML-shaped tool calls
+            # leak into chat. Common causes: missing mcp/uvicorn/starlette
+            # deps, or absolute-vs-relative import mismatch in the bridge
+            # module's own imports.
+            logger.warning(
+                "claude-cli plugin: tool_catalog_bridge unavailable (%s) — "
+                "tools-mode will degrade to text-only. Install plugin "
+                "deps with `pip install -e <plugin-dir>` or check the "
+                "import path.",
+                exc,
+            )
+            return
+
+    bridge = _tcb.get_bridge()
+    if bridge.is_configured():
+        return
+    bridge.configure(
+        catalog_provider=_hermes_catalog_provider,
+        executor=_hermes_tool_executor,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Public entrypoint
 # ---------------------------------------------------------------------------
 
 
 def apply_patches() -> None:
-    """Apply all six monkey-patches. Safe to call multiple times."""
+    """Apply all monkey-patches. Safe to call multiple times."""
     _patch_overlays()
     _patch_provider_registry()
     _patch_resolve_external_process_creds()
     _patch_resolve_runtime_provider()
     _patch_auxiliary_resolve_provider_client()
     _patch_create_openai_client()
+    _patch_expose_tool_bridge()
 
 
 def patch_targets_landed() -> dict[str, bool]:
@@ -472,5 +615,17 @@ def patch_targets_landed() -> dict[str, bool]:
         )
     except Exception:
         landed["create_openai_client"] = False
+
+    # Patch G/H — bridge configuration. The bridge is a separate module
+    # that may not have been imported yet (lazy on first tools-mode call).
+    # If import fails, the patch is considered not landed.
+    try:
+        try:
+            from . import tool_catalog_bridge as _tcb
+        except ImportError:
+            import tool_catalog_bridge as _tcb  # type: ignore[no-redef]
+        landed["tool_bridge_configured"] = bool(_tcb.get_bridge().is_configured())
+    except Exception:
+        landed["tool_bridge_configured"] = False
 
     return landed
