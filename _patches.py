@@ -240,7 +240,12 @@ def _patch_resolve_runtime_provider() -> None:
                 "source": creds.get("source", "process"),
                 "requested_provider": requested,
             }
-        return original(requested, *args, **kwargs)
+        # Upstream ``resolve_runtime_provider`` is declared keyword-only
+        # (``def resolve_runtime_provider(*, requested=None, ...)``).
+        # Forwarding ``requested`` positionally raises TypeError, which the
+        # gateway surfaces as "Provider authentication failed" for every
+        # non-claude-cli call.
+        return original(requested=requested, **kwargs)
 
     patched._claude_cli_patched = True  # type: ignore[attr-defined]
     _rmod.resolve_runtime_provider = patched

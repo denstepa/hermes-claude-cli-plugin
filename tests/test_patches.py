@@ -95,6 +95,45 @@ def test_resolve_runtime_provider_delegates_for_other_providers(
     assert called["requested"] == "openai"
 
 
+def test_resolve_runtime_provider_forwards_requested_as_keyword(
+    patched_plugin_loaded, monkeypatch,
+):
+    """Regression: the wrapper must forward ``requested`` as a keyword arg.
+
+    Upstream ``resolve_runtime_provider`` is declared keyword-only
+    (``def resolve_runtime_provider(*, requested=None, ...)``). Forwarding
+    positionally raises::
+
+        TypeError: resolve_runtime_provider() takes 0 positional arguments
+        but 1 positional argument (and N keyword-only arguments) were given
+
+    which the gateway catches and surfaces as
+    ``⚠️ Provider authentication failed: ...`` for every non-claude-cli
+    resolution. This test installs a keyword-only fake as the wrapped
+    ``original`` so a regression to positional forwarding fails loudly.
+    """
+    from hermes_cli import runtime_provider as _rmod
+    from _patches import _patch_resolve_runtime_provider
+
+    captured: dict = {}
+
+    def keyword_only_original(*, requested=None, **kwargs):
+        captured["requested"] = requested
+        captured["kwargs"] = kwargs
+        return {"provider": requested, "delegated": True}
+
+    monkeypatch.setattr(_rmod, "resolve_runtime_provider", keyword_only_original)
+    _patch_resolve_runtime_provider()  # re-wrap over our keyword-only fake
+
+    out = _rmod.resolve_runtime_provider(
+        requested="openai", target_model="gpt-4",
+    )
+
+    assert out == {"provider": "openai", "delegated": True}
+    assert captured["requested"] == "openai"
+    assert captured["kwargs"] == {"target_model": "gpt-4"}
+
+
 def test_resolve_external_process_creds_delegates_for_other_providers(
     patched_plugin_loaded, monkeypatch,
 ):
